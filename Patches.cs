@@ -15,4 +15,15 @@ namespace OssieCustomColors
                 ui.OnBookHidden();
         }
     }
+
+    [HarmonyPatch(typeof(PiecePlacementCursor), "OnAccept")]
+    static class Patch_PiecePlacementCursor_OnAccept
+    {
+        static bool Prefix(PiecePlacementCursor __instance)
+        {
+            var ui = ColorPickerUI.Instance;
+            if (ui == null) return true;
+            return !ui.HandleEyedropperWorldAccept(__instance);
+        }
+    }
 }

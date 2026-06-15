@@ -6,7 +6,7 @@ using UnityEngine.UI;
 
 namespace OssieCustomColors
 {
-    public partial class ColorPickerUI : MonoBehaviour, InputReceiver
+    public partial class ColorPickerUI : MonoBehaviour, InputReceiver, IGameEventListener
     {
         public static ColorPickerUI Instance { get; private set; }
 
@@ -15,11 +15,17 @@ namespace OssieCustomColors
         List<Color> _savedColors;
         int _selectedIdx = -1;
         PickableCustomizationButton[] _allColorBtns;
+        PickableCustomizationButton[] _allBlockColorBtns;
+        SpriteRenderer[] _colorBtnRenderers;
         int _rightmostBtnIdx;
         float _btnW, _btnH;
         bool _layoutReady;
+        bool _nativeButtonsHidden;
+        bool _nativeVisibilityDirty = true;
         bool _open;
         bool _bookOpen;
+        bool _deleteMode;
+        int _editingSavedColorIndex = -1;
         InventoryBook _inventoryBookCache;
         float _r, _g, _b;
         float _h, _s, _v;
@@ -29,6 +35,7 @@ namespace OssieCustomColors
         // HSV picker textures
         Texture2D _svTex;
         Texture2D _hueTex;
+        Color[] _svPixels;
         float _lastHueForSvTex = -1f;
         bool _svDragging, _hueDragging;
 
@@ -38,6 +45,16 @@ namespace OssieCustomColors
         Color _lastBackendColor = Color.white;
         string _lastDisplayHex = "";
         string _lastBackendHex = "";
+        readonly Color[] _nearestBackendColors = new Color[8];
+        readonly Color[] _nearestDisplayColors = new Color[8];
+        readonly float[] _nearestDistances = new float[8];
+        bool _eyedropperActive;
+        bool _pendingReopenPicker;
+        bool _reopenGotoRequested;
+        bool _eyedropperCancelQueued;
+        int _eyedropperPlayerNumber;
+        int _pendingColorPageNumber = -1;
+        Controller _eyedropperController;
 
         // styles
         bool _stylesReady;
@@ -63,14 +80,21 @@ namespace OssieCustomColors
         Image _toggleBg;
         Text _toggleText;
         Rect _toggleGuiRect;
+        Image _trashBg, _trashCanBody, _trashCanLid;
+        RectTransform _trashRt;
+        Rect _trashGuiRect;
         Image _plusBg;
         Text _plusText;
         RectTransform _plusRt;
         Rect _plusGuiRect;
         readonly List<CanvasSwatch> _swatchViews = new List<CanvasSwatch>();
         readonly List<Rect> _swatchGuiRects = new List<Rect>();
-        readonly List<Rect> _deleteGuiRects = new List<Rect>();
+        readonly List<Rect> _editGuiRects = new List<Rect>();
         readonly List<Graphic> _pickerGraphics = new List<Graphic>();
+        readonly List<PickableCustomizationButton> _buttonBuildBuffer = new List<PickableCustomizationButton>();
+        readonly List<PickableCustomizationButton> _blockColorBuildBuffer = new List<PickableCustomizationButton>();
+        readonly List<PickCursor> _cachedCursorRendererCursors = new List<PickCursor>();
+        readonly List<SpriteRenderer> _cachedCursorRenderers = new List<SpriteRenderer>();
         RectTransform _pickerRoot;
         Image _pickerPanelBg;
         Text _pickerTitle;
@@ -81,10 +105,10 @@ namespace OssieCustomColors
         InputField _hexField;
         Image _hexBg;
         Image _previewImage;
-        Image _useBg, _saveBg, _cancelBg;
+        Image _useBg, _saveBg, _pickBg, _pickIconHandle, _pickIconTip, _cancelBg;
         Text _useText, _saveText, _cancelText;
-        RectTransform _useRt, _saveRt, _cancelRt;
-        Rect _panelGuiRect, _svGuiRect, _hueGuiRect, _hexGuiRect, _useGuiRect, _saveGuiRect, _cancelGuiRect;
+        RectTransform _useRt, _saveRt, _pickRt, _cancelRt;
+        Rect _panelGuiRect, _svGuiRect, _hueGuiRect, _hexGuiRect, _useGuiRect, _saveGuiRect, _pickGuiRect, _cancelGuiRect;
         int _acceptPressedFrame = -999;
         int _acceptConsumedFrame = -999;
         int _acceptReleasedFrame = -999;
@@ -99,6 +123,7 @@ namespace OssieCustomColors
         static readonly Color ColBtnText = new Color(0.10f, 0.09f, 0.06f, 1f);
         static readonly Color ColDark    = new Color(0.10f, 0.10f, 0.12f, 0.95f);
         static readonly Color ColAccent  = new Color(0.30f, 0.65f, 1.00f, 0.95f);
+        static readonly Color ColDanger  = new Color(1.00f, 0.18f, 0.14f, 0.95f);
 
         // Implemented by CalibrationTools.cs when present; no-op in release builds.
         partial void LoadCalibrationData();
@@ -109,6 +134,8 @@ namespace OssieCustomColors
         {
             Instance = this;
             Controller.AddGlobalReceiver(this);
+            GameEventManager.ChangeListener<PauseEvent>(this, true);
+            GameEventManager.ChangeListener<SoftPauseEvent>(this, true);
             LoadColors();
             LoadCalibrationData();
         }
@@ -117,6 +144,8 @@ namespace OssieCustomColors
         {
             if (Instance == this) Instance = null;
             Controller.RemoveGlobalReceiver(this);
+            GameEventManager.ChangeListener<PauseEvent>(this, false);
+            GameEventManager.ChangeListener<SoftPauseEvent>(this, false);
             DestroyCanvasUi();
             if (_uiSprite != null) Destroy(_uiSprite);
             if (_svTex  != null) Destroy(_svTex);
@@ -150,18 +179,13 @@ namespace OssieCustomColors
             {
                 _bookOpen = true;
                 _open = false;
-                _allColorBtns = null;
-                _layoutReady = false;
-                _btnW = _btnH = 0f;
+                InvalidateButtonCache(restoreNatives: true);
             }
             else if (!bookActiveNow && _bookOpen)
             {
                 _bookOpen = false;
                 _open = false;
-                _allColorBtns = null;
-                _layoutReady = false;
-                _btnW = _btnH = 0f;
-                SyncNativesToMode();
+                InvalidateButtonCache(restoreNatives: true);
             }
 
             if (!freeplay || !_bookOpen)
@@ -173,10 +197,14 @@ namespace OssieCustomColors
                 {
                     _customMode = false;
                     _open = false;
+                    CancelEyedropperMode(reopenPicker: false);
+                    _nativeVisibilityDirty = true;
                     SyncNativesToMode();
                 }
                 return;
             }
+
+            HandlePendingPickerReopen();
 
             if (_open && Input.GetKeyDown(KeyCode.Escape))
                 _open = false;
@@ -186,6 +214,8 @@ namespace OssieCustomColors
             bool colorsTabActive = _layoutReady && IsColorPageActive();
             if (!colorsTabActive)
                 _open = false;
+            else
+                HandlePendingPickerReopen();
 
             SyncNativesToMode();
             UpdateCanvasUi(colorsTabActive);
@@ -198,20 +228,15 @@ namespace OssieCustomColors
             _bookOpen = true;
             _open = false;
             _inventoryBookCache = null;
-            _allColorBtns = null;
-            _layoutReady = false;
-            _btnW = _btnH = 0f;
+            InvalidateButtonCache(restoreNatives: true);
         }
 
         public void OnBookHidden()
         {
             _bookOpen = false;
             _open = false;
-            _allColorBtns = null;
-            _layoutReady = false;
-            _btnW = _btnH = 0f;
+            InvalidateButtonCache(restoreNatives: true);
             SetCanvasVisible(false);
-            SyncNativesToMode();
         }
 
         public void Open(Color current)
@@ -225,8 +250,55 @@ namespace OssieCustomColors
 
         void OnGUI()
         {
+            if (_eyedropperActive)
+                DrawEyedropperOverlay();
             if (!IsFreeplay() || !_bookOpen) return;
             DrawCalibrationUI();
+        }
+
+        void IGameEventListener.handleEvent(global::GameEvent.GameEvent e)
+        {
+            if (!_eyedropperActive || e == null) return;
+
+            if (e is PauseEvent pauseEvent && pauseEvent.Paused)
+                ClearEyedropperStateOnly();
+            else if (e is SoftPauseEvent softPauseEvent && softPauseEvent.SoftPaused)
+                ClearEyedropperStateOnly();
+        }
+
+        void DrawEyedropperOverlay()
+        {
+            EnsureStyles();
+            if (!_stylesReady) return;
+
+            const float w = 760f;
+            const float h = 250f;
+            var rect = new Rect((Screen.width - w) * 0.5f, 20f, w, h);
+            GUI.DrawTexture(rect, _texPanel != null ? _texPanel : Texture2D.whiteTexture);
+            var body = new GUIStyle(_labelStyle)
+            {
+                fontSize = 16,
+                wordWrap = true,
+                alignment = TextAnchor.UpperLeft
+            };
+            GUI.Label(new Rect(rect.x + 20f, rect.y + 14f, rect.width - 40f, 34f), "OCC EYEDROPPER MODE", _titleStyle);
+            GUI.Label(new Rect(rect.x + 30f, rect.y + 62f, rect.width - 60f, 44f), "Hover a placed colorable block and click / press Accept to copy its color.", body);
+            GUI.Label(new Rect(rect.x + 30f, rect.y + 116f, rect.width - 60f, 44f), "Click empty space to cancel and return to OCC without changing color.", body);
+            GUI.Label(new Rect(rect.x + 30f, rect.y + 170f, rect.width - 60f, 52f), "Back / B cancels and returns to the OCC color picker. Escape is disabled in this mode.", body);
+        }
+
+        void InvalidateButtonCache(bool restoreNatives)
+        {
+            if (restoreNatives)
+                SetNativeButtonsVisible(true);
+
+            _allColorBtns = null;
+            _allBlockColorBtns = null;
+            _colorBtnRenderers = null;
+            _layoutReady = false;
+            _btnW = _btnH = 0f;
+            _nativeVisibilityDirty = true;
+            ClearCursorRendererCache();
         }
 
         // ---- native button cache ----
@@ -236,30 +308,44 @@ namespace OssieCustomColors
             if (_layoutReady && _allColorBtns != null && _allColorBtns.Length > 0 && _allColorBtns[0] != null && IsCurrentColorPageButton(_allColorBtns[0]))
                 return;
 
-            _layoutReady = false;
-            _allColorBtns = null;
+            InvalidateButtonCache(restoreNatives: true);
 
-            var found = Object.FindObjectsOfType<PickableCustomizationButton>(true)
-                .Where(IsCurrentColorPageButton)
-                .OrderByDescending(b => b.transform.position.y)
-                .ThenBy(b => b.transform.position.x)
-                .ToArray();
+            _buttonBuildBuffer.Clear();
+            _blockColorBuildBuffer.Clear();
+            var all = Object.FindObjectsOfType<PickableCustomizationButton>(true);
+            for (int i = 0; i < all.Length; i++)
+            {
+                var button = all[i];
+                if (button == null || button.customizationType != CustomizationType.BlockColors)
+                    continue;
+
+                _blockColorBuildBuffer.Add(button);
+                if (IsCurrentColorPageButton(button))
+                    _buttonBuildBuffer.Add(button);
+            }
+
+            if (_blockColorBuildBuffer.Count > 0)
+                _allBlockColorBtns = _blockColorBuildBuffer.ToArray();
+
+            _buttonBuildBuffer.Sort(CompareColorButtonsForLayout);
+            var found = _buttonBuildBuffer.ToArray();
 
             if (found.Length == 0) return;
             Plugin.Log.LogInfo($"[OssieCustomColors] RefreshButtons: {found.Length} current-page BlockColors buttons found");
 
             _allColorBtns = found;
+            _colorBtnRenderers = new SpriteRenderer[_allColorBtns.Length];
 
             var cam = InventoryLayoutCamera();
             if (cam == null)
             {
-                _allColorBtns = null;
+                InvalidateButtonCache(restoreNatives: false);
                 return;
             }
 
             if (!TryUpdateButtonSize(cam, keepLargest: false))
             {
-                _allColorBtns = null;
+                InvalidateButtonCache(restoreNatives: false);
                 _btnW = _btnH = 0f;
                 return;
             }
@@ -274,7 +360,20 @@ namespace OssieCustomColors
 
             _maxColors = Mathf.Max(1, _allColorBtns.Length - 1);
             _layoutReady = true;
+            _nativeVisibilityDirty = true;
             Plugin.Log.LogInfo($"[OssieCustomColors] Layout ready: {_allColorBtns.Length} buttons, max={_maxColors}, size={_btnW:F1}x{_btnH:F1}px, rightmost={_rightmostBtnIdx}");
+        }
+
+        static int CompareColorButtonsForLayout(PickableCustomizationButton a, PickableCustomizationButton b)
+        {
+            if (a == b) return 0;
+            if (a == null) return 1;
+            if (b == null) return -1;
+
+            Vector3 ap = a.transform.position;
+            Vector3 bp = b.transform.position;
+            int y = bp.y.CompareTo(ap.y);
+            return y != 0 ? y : ap.x.CompareTo(bp.x);
         }
 
         bool IsCurrentColorPageButton(PickableCustomizationButton button)
@@ -296,9 +395,16 @@ namespace OssieCustomColors
             if (cam == null || _allColorBtns == null || _allColorBtns.Length == 0)
                 return false;
 
-            var sr = _allColorBtns
-                .Select(b => b != null ? b.GetComponentInChildren<SpriteRenderer>(true) : null)
-                .FirstOrDefault(r => r != null && r.enabled && r.gameObject.activeInHierarchy && r.bounds.size.sqrMagnitude > 0.0001f);
+            SpriteRenderer sr = null;
+            for (int i = 0; i < _allColorBtns.Length; i++)
+            {
+                var candidate = GetColorButtonRenderer(i);
+                if (candidate == null || !candidate.enabled || !candidate.gameObject.activeInHierarchy || candidate.bounds.size.sqrMagnitude <= 0.0001f)
+                    continue;
+
+                sr = candidate;
+                break;
+            }
             if (sr == null) return false;
 
             if (!TryGetProjectedBounds(cam, sr.bounds, out float w, out float h))
@@ -313,6 +419,24 @@ namespace OssieCustomColors
 
             _btnW = _btnH = size;
             return true;
+        }
+
+        SpriteRenderer GetColorButtonRenderer(int index)
+        {
+            if (_allColorBtns == null || index < 0 || index >= _allColorBtns.Length)
+                return null;
+
+            if (_colorBtnRenderers == null || _colorBtnRenderers.Length != _allColorBtns.Length)
+                _colorBtnRenderers = new SpriteRenderer[_allColorBtns.Length];
+
+            var renderer = _colorBtnRenderers[index];
+            if (renderer != null)
+                return renderer;
+
+            var button = _allColorBtns[index];
+            renderer = button != null ? button.GetComponentInChildren<SpriteRenderer>(true) : null;
+            _colorBtnRenderers[index] = renderer;
+            return renderer;
         }
 
         bool TryGetProjectedBounds(Camera cam, Bounds bounds, out float w, out float h)
@@ -366,30 +490,37 @@ namespace OssieCustomColors
         void SyncNativesToMode()
         {
             bool hide = _customMode && _layoutReady;
-            var all = Object.FindObjectsOfType<PickableCustomizationButton>(true);
-            for (int i = 0; i < all.Length; i++)
-            {
-                var b = all[i];
-                if (b == null) continue;
-                if (b.customizationType != CustomizationType.BlockColors) continue;
-                bool desired = !hide;
-                if (b.gameObject.activeSelf != desired)
-                    b.gameObject.SetActive(desired);
-            }
+            if (!_nativeVisibilityDirty && _nativeButtonsHidden == hide)
+                return;
+
+            SetNativeButtonsVisible(!hide);
+            _nativeButtonsHidden = hide;
+            _nativeVisibilityDirty = false;
         }
 
         void ShowNativeButtons()
         {
-            if (_allColorBtns == null) return;
-            foreach (var b in _allColorBtns)
-                if (b != null) b.gameObject.SetActive(true);
+            _nativeVisibilityDirty = true;
+            SyncNativesToMode();
         }
 
         void HideNativeButtons()
         {
-            if (_allColorBtns == null) return;
-            foreach (var b in _allColorBtns)
-                if (b != null) b.gameObject.SetActive(false);
+            _nativeVisibilityDirty = true;
+            SyncNativesToMode();
+        }
+
+        void SetNativeButtonsVisible(bool visible)
+        {
+            var buttons = _allBlockColorBtns ?? _allColorBtns;
+            if (buttons == null) return;
+
+            for (int i = 0; i < buttons.Length; i++)
+            {
+                var b = buttons[i];
+                if (b != null && b.gameObject.activeSelf != visible)
+                    b.gameObject.SetActive(visible);
+            }
         }
 
         // ---- shared rect helpers ----
@@ -397,9 +528,15 @@ namespace OssieCustomColors
         Rect ToggleRect(Camera cam)
         {
             var p = cam.WorldToScreenPoint(_allColorBtns[_rightmostBtnIdx].transform.position);
-            float cx = p.x + _btnW * 0.65f;
+            float cx = p.x + _btnW * 0.45f;
             float cy = Screen.height - p.y - _btnH;
             return new Rect(cx - _btnW * 0.5f, cy - _btnH * 0.5f, _btnW, _btnH);
+        }
+
+        Rect TrashRect(Camera cam)
+        {
+            var toggle = ToggleRect(cam);
+            return new Rect(toggle.x - toggle.width - _btnW * 0.15f, toggle.y, toggle.width, toggle.height);
         }
 
         Rect PlusRect(Camera cam)
@@ -774,15 +911,21 @@ namespace OssieCustomColors
             SpriteRenderer cursorRenderer;
             if (TryGetInventoryCursorRenderer(out cursorRenderer))
             {
-                canvas.sortingLayerID = cursorRenderer.sortingLayerID;
-                canvas.sortingOrder = Mathf.Max(short.MinValue, cursorRenderer.sortingOrder - 100);
+                int sortingOrder = Mathf.Max(short.MinValue, cursorRenderer.sortingOrder - 100);
+                if (canvas.sortingLayerID != cursorRenderer.sortingLayerID)
+                    canvas.sortingLayerID = cursorRenderer.sortingLayerID;
+                if (canvas.sortingOrder != sortingOrder)
+                    canvas.sortingOrder = sortingOrder;
                 return;
             }
 
             if (_uiPage != null && _uiPage.textCanvas != null)
             {
-                canvas.sortingLayerID = _uiPage.textCanvas.sortingLayerID;
-                canvas.sortingOrder = _uiPage.textCanvas.sortingOrder + 1000;
+                int sortingOrder = _uiPage.textCanvas.sortingOrder + 1000;
+                if (canvas.sortingLayerID != _uiPage.textCanvas.sortingLayerID)
+                    canvas.sortingLayerID = _uiPage.textCanvas.sortingLayerID;
+                if (canvas.sortingOrder != sortingOrder)
+                    canvas.sortingOrder = sortingOrder;
                 return;
             }
 
@@ -803,17 +946,60 @@ namespace OssieCustomColors
             cursorRenderer = null;
             if (_inventoryBookCache == null || _inventoryBookCache.cursors == null) return false;
 
+            if (!CursorRendererCacheMatches())
+                RebuildCursorRendererCache();
+
             for (int i = 0; i < _inventoryBookCache.cursors.Count; i++)
             {
                 var cursor = _inventoryBookCache.cursors[i];
                 if (cursor == null) continue;
-                var sr = cursor.GetComponentInChildren<SpriteRenderer>(true);
+                var sr = i < _cachedCursorRenderers.Count ? _cachedCursorRenderers[i] : null;
+                if (sr == null)
+                {
+                    sr = cursor.GetComponentInChildren<SpriteRenderer>(true);
+                    while (_cachedCursorRenderers.Count <= i)
+                        _cachedCursorRenderers.Add(null);
+                    _cachedCursorRenderers[i] = sr;
+                }
                 if (sr == null) continue;
                 cursorRenderer = sr;
                 return true;
             }
 
             return false;
+        }
+
+        void RebuildCursorRendererCache()
+        {
+            ClearCursorRendererCache();
+            if (_inventoryBookCache == null || _inventoryBookCache.cursors == null)
+                return;
+
+            for (int i = 0; i < _inventoryBookCache.cursors.Count; i++)
+            {
+                var cursor = _inventoryBookCache.cursors[i];
+                _cachedCursorRendererCursors.Add(cursor);
+                _cachedCursorRenderers.Add(cursor != null ? cursor.GetComponentInChildren<SpriteRenderer>(true) : null);
+            }
+        }
+
+        bool CursorRendererCacheMatches()
+        {
+            if (_inventoryBookCache == null || _inventoryBookCache.cursors == null)
+                return _cachedCursorRendererCursors.Count == 0;
+            if (_cachedCursorRendererCursors.Count != _inventoryBookCache.cursors.Count)
+                return false;
+
+            for (int i = 0; i < _cachedCursorRendererCursors.Count; i++)
+                if (_cachedCursorRendererCursors[i] != _inventoryBookCache.cursors[i])
+                    return false;
+            return true;
+        }
+
+        void ClearCursorRendererCache()
+        {
+            _cachedCursorRendererCursors.Clear();
+            _cachedCursorRenderers.Clear();
         }
 
         InventoryPage GetColorPage()
@@ -835,6 +1021,11 @@ namespace OssieCustomColors
             _toggleBg = NewImage("ToggleBackground", ColDark);
             _toggleRt = _toggleBg.rectTransform;
             _toggleText = NewText("ToggleText", "C", 16, TextAnchor.MiddleCenter, Color.white, _toggleRt);
+
+            _trashBg = NewImage("TrashBackground", ColDark);
+            _trashRt = _trashBg.rectTransform;
+            _trashCanBody = NewImage("TrashCanBody", ColBody);
+            _trashCanLid = NewImage("TrashCanLid", ColBody);
 
             _plusBg = NewImage("PlusBackground", ColDark);
             _plusRt = _plusBg.rectTransform;
@@ -895,6 +1086,15 @@ namespace OssieCustomColors
             _pickerGraphics.Add(_saveBg);
             _saveText = NewText("SaveText", "Save Color", 14, TextAnchor.MiddleCenter, ColBtnText, _saveRt);
             _pickerGraphics.Add(_saveText);
+            _pickBg = NewImage("EyedropperButton", ColDark, _pickerRoot);
+            _pickRt = _pickBg.rectTransform;
+            _pickerGraphics.Add(_pickBg);
+            _pickIconHandle = NewImage("EyedropperHandle", Color.white, _pickerRoot);
+            _pickIconHandle.rectTransform.localRotation = Quaternion.Euler(0f, 0f, -45f);
+            _pickerGraphics.Add(_pickIconHandle);
+            _pickIconTip = NewImage("EyedropperTip", Color.white, _pickerRoot);
+            _pickIconTip.rectTransform.localRotation = Quaternion.Euler(0f, 0f, -45f);
+            _pickerGraphics.Add(_pickIconTip);
             _cancelBg = NewImage("CancelButton", ColBtn, _pickerRoot);
             _cancelRt = _cancelBg.rectTransform;
             _pickerGraphics.Add(_cancelBg);
@@ -990,7 +1190,7 @@ namespace OssieCustomColors
             _pickerGraphics.Clear();
             _swatchViews.Clear();
             _swatchGuiRects.Clear();
-            _deleteGuiRects.Clear();
+            _editGuiRects.Clear();
 
             if (_uiRoot != null)
                 Destroy(_uiRoot.gameObject);
@@ -1014,10 +1214,21 @@ namespace OssieCustomColors
                 _uiRoot.gameObject.SetActive(visible);
         }
 
+        void SetTrashVisible(bool visible)
+        {
+            if (_trashRt != null && _trashRt.gameObject.activeSelf != visible)
+                _trashRt.gameObject.SetActive(visible);
+            if (_trashCanBody != null && _trashCanBody.gameObject.activeSelf != visible)
+                _trashCanBody.gameObject.SetActive(visible);
+            if (_trashCanLid != null && _trashCanLid.gameObject.activeSelf != visible)
+                _trashCanLid.gameObject.SetActive(visible);
+        }
+
         void HideCustomPaletteVisuals()
         {
             if (_plusRt != null)
                 _plusRt.gameObject.SetActive(false);
+            SetTrashVisible(false);
             for (int i = 0; i < _swatchViews.Count; i++)
             {
                 _swatchViews[i].Root.gameObject.SetActive(false);
@@ -1032,6 +1243,7 @@ namespace OssieCustomColors
             if (_allColorBtns == null || _allColorBtns.Length == 0 || cam == null)
             {
                 _toggleRt.gameObject.SetActive(false);
+                SetTrashVisible(false);
                 _plusRt.gameObject.SetActive(false);
                 for (int i = 0; i < _swatchViews.Count; i++)
                 {
@@ -1040,7 +1252,7 @@ namespace OssieCustomColors
                     _swatchViews[i].DeleteRoot.gameObject.SetActive(false);
                 }
                 _swatchGuiRects.Clear();
-                _deleteGuiRects.Clear();
+                _editGuiRects.Clear();
                 SetPickerGraphicsVisible(false);
                 return;
             }
@@ -1053,9 +1265,19 @@ namespace OssieCustomColors
                 Plugin.Log.LogInfo($"[OssieCustomColors] Toggle rect: {_toggleGuiRect}");
             SetRectFromGui(_toggleRt, _toggleGuiRect);
 
+            bool trashActive = _customMode;
+            SetTrashVisible(trashActive);
+            if (trashActive)
+            {
+                _trashGuiRect = TrashRect(cam);
+                SetRectFromGui(_trashRt, _trashGuiRect);
+                SetRectFromGui(_trashCanBody.rectTransform, new Rect(_trashGuiRect.x + _trashGuiRect.width * 0.32f, _trashGuiRect.y + _trashGuiRect.height * 0.40f, _trashGuiRect.width * 0.36f, _trashGuiRect.height * 0.34f));
+                SetRectFromGui(_trashCanLid.rectTransform, new Rect(_trashGuiRect.x + _trashGuiRect.width * 0.27f, _trashGuiRect.y + _trashGuiRect.height * 0.28f, _trashGuiRect.width * 0.46f, _trashGuiRect.height * 0.08f));
+            }
+
             EnsureSwatchViews();
             _swatchGuiRects.Clear();
-            _deleteGuiRects.Clear();
+            _editGuiRects.Clear();
 
             int shown = Mathf.Min(_savedColors != null ? _savedColors.Count : 0, _maxColors);
             for (int i = 0; i < _swatchViews.Count; i++)
@@ -1067,12 +1289,12 @@ namespace OssieCustomColors
                 if (!active) continue;
 
                 var swRect = SwatchRect(cam, i + 1);
-                var xRect = new Rect(swRect.xMax - 14f, swRect.yMin, 14f, 14f);
+                var editRect = new Rect(swRect.xMax - 16f, swRect.yMin, 16f, 16f);
                 _swatchGuiRects.Add(swRect);
-                _deleteGuiRects.Add(xRect);
+                _editGuiRects.Add(editRect);
                 SetRectFromGui(_swatchViews[i].Root, swRect);
                 SetRectFromGui(_swatchViews[i].Border.rectTransform, new Rect(swRect.x - 2f, swRect.y - 2f, swRect.width + 4f, swRect.height + 4f));
-                SetRectFromGui(_swatchViews[i].DeleteRoot, xRect);
+                SetRectFromGui(_swatchViews[i].DeleteRoot, editRect);
             }
 
             bool plusActive = _customMode && _savedColors != null && _savedColors.Count < _maxColors;
@@ -1090,16 +1312,15 @@ namespace OssieCustomColors
         void LayoutPickerCanvas()
         {
             const float pad     = 18f;
-            const float svSz    = 260f;
+            const float svH     = 260f;
             const float hueSz   = 18f;
             const float titleH  = 28f;
             const float hexH    = 28f;
             const float swatchH = 28f;
-            const float btnsH   = 42f;
-            const float pw      = 360f;
+            const float btnsH   = 44f;
+            const float pw      = 430f;
             float innerW = pw - pad * 2f;
-            float svX    = (innerW - svSz) / 2f;
-            float ph = pad + titleH + 12f + svSz + 8f + hueSz + 10f + hexH + 8f + swatchH + 12f + btnsH + pad;
+            float ph = pad + titleH + 12f + svH + 8f + hueSz + 10f + hexH + 8f + swatchH + 12f + btnsH + pad;
             float px = (Screen.width  - pw) * 0.5f;
             float py = (Screen.height - ph) * 0.5f;
             float ix = px + pad;
@@ -1110,15 +1331,15 @@ namespace OssieCustomColors
             SetRectFromGui(_pickerTitle.rectTransform, new Rect(ix, cy, innerW, titleH));
             cy += titleH + 12f;
 
-            _svGuiRect = new Rect(ix + svX, cy, svSz, svSz);
+            _svGuiRect = new Rect(ix, cy, innerW, svH);
             SetRectFromGui(_svRaw.rectTransform, _svGuiRect);
             float cx2 = _svGuiRect.x + _s * _svGuiRect.width;
             float cy2 = _svGuiRect.y + (1f - _v) * _svGuiRect.height;
             SetRectFromGui(_svCursorOuter.rectTransform, new Rect(cx2 - 6f, cy2 - 6f, 12f, 12f));
             SetRectFromGui(_svCursorInner.rectTransform, new Rect(cx2 - 4f, cy2 - 4f, 8f, 8f));
-            cy += svSz + 8f;
+            cy += svH + 8f;
 
-            _hueGuiRect = new Rect(ix + svX, cy, svSz, hueSz);
+            _hueGuiRect = new Rect(ix, cy, innerW, hueSz);
             SetRectFromGui(_hueRaw.rectTransform, _hueGuiRect);
             float hx = _hueGuiRect.x + _h * _hueGuiRect.width;
             SetRectFromGui(_hueMarkerOuter.rectTransform, new Rect(hx - 2f, _hueGuiRect.y - 1f, 4f, _hueGuiRect.height + 2f));
@@ -1130,14 +1351,20 @@ namespace OssieCustomColors
             SetRectFromGui(_hexBg.rectTransform, _hexGuiRect);
             cy += hexH + 8f;
 
-            SetRectFromGui(_previewImage.rectTransform, new Rect(ix, cy, innerW, swatchH));
+            float pickSz = swatchH;
+            float pickGap = 8f;
+            SetRectFromGui(_previewImage.rectTransform, new Rect(ix, cy, innerW - pickSz - pickGap, swatchH));
+            _pickGuiRect = new Rect(ix + innerW - pickSz, cy, pickSz, pickSz);
+            SetRectFromGui(_pickRt, _pickGuiRect);
+            SetRectFromGui(_pickIconHandle.rectTransform, new Rect(_pickGuiRect.x + 11f, _pickGuiRect.y + 6f, 5f, 18f));
+            SetRectFromGui(_pickIconTip.rectTransform, new Rect(_pickGuiRect.x + 17f, _pickGuiRect.y + 17f, 6f, 6f));
             cy += swatchH + 12f;
 
-            float totalBtnsW = 100f + 6f + 100f + 6f + 80f;
+            float totalBtnsW = 118f + 8f + 118f + 8f + 92f;
             float bx = ix + (innerW - totalBtnsW) / 2f;
-            _useGuiRect = new Rect(bx, cy, 100f, btnsH);
-            _saveGuiRect = new Rect(bx + 106f, cy, 100f, btnsH);
-            _cancelGuiRect = new Rect(bx + 212f, cy, 80f, btnsH);
+            _useGuiRect = new Rect(bx, cy, 118f, btnsH);
+            _saveGuiRect = new Rect(bx + 126f, cy, 118f, btnsH);
+            _cancelGuiRect = new Rect(bx + 252f, cy, 92f, btnsH);
             SetRectFromGui(_useRt, _useGuiRect);
             SetRectFromGui(_saveRt, _saveGuiRect);
             SetRectFromGui(_cancelRt, _cancelGuiRect);
@@ -1158,15 +1385,18 @@ namespace OssieCustomColors
             Vector2 pointer;
             bool havePointer = TryGetCurrentGuiPointer(out pointer);
             _plusBg.color = havePointer && _plusGuiRect.Contains(pointer) ? ColAccent : ColDark;
+            SetTrashVisual(havePointer, pointer);
 
             int shown = Mathf.Min(_savedColors != null ? _savedColors.Count : 0, _swatchViews.Count);
             for (int i = 0; i < shown; i++)
             {
                 var view = _swatchViews[i];
                 view.Fill.color = _savedColors[i];
-                view.Border.gameObject.SetActive(i == _selectedIdx);
+                bool deleteHover = _deleteMode && havePointer && i < _swatchGuiRects.Count && _swatchGuiRects[i].Contains(pointer);
+                view.Border.color = deleteHover ? ColDanger : Color.white;
+                view.Border.gameObject.SetActive(i == _selectedIdx || deleteHover);
                 bool hover = havePointer && i < _swatchGuiRects.Count && _swatchGuiRects[i].Contains(pointer);
-                view.DeleteRoot.gameObject.SetActive(_customMode && hover);
+                view.DeleteRoot.gameObject.SetActive(_customMode && !_deleteMode && hover);
             }
 
             bool pickerVisible = _open;
@@ -1190,8 +1420,30 @@ namespace OssieCustomColors
             }
 
             SetActionVisual(_useBg, _useText, _useGuiRect, havePointer, pointer);
+            if (_saveText != null)
+                _saveText.text = _editingSavedColorIndex >= 0 ? "Update Color" : "Save Color";
             SetActionVisual(_saveBg, _saveText, _saveGuiRect, havePointer, pointer);
+            SetEyedropperVisual(havePointer, pointer);
             SetActionVisual(_cancelBg, _cancelText, _cancelGuiRect, havePointer, pointer);
+        }
+
+        void SetEyedropperVisual(bool havePointer, Vector2 pointer)
+        {
+            bool hover = havePointer && _pickGuiRect.Contains(pointer);
+            _pickBg.color = hover ? ColAccent : ColDark;
+            _pickIconHandle.color = hover ? Color.white : ColBody;
+            _pickIconTip.color = hover ? Color.white : ColBody;
+        }
+
+        void SetTrashVisual(bool havePointer, Vector2 pointer)
+        {
+            if (_trashBg == null) return;
+
+            bool hover = havePointer && _trashGuiRect.Contains(pointer);
+            Color iconColor = _deleteMode || hover ? Color.white : ColBody;
+            _trashBg.color = _deleteMode ? ColDanger : (hover ? ColBtnHov : ColDark);
+            _trashCanBody.color = iconColor;
+            _trashCanLid.color = iconColor;
         }
 
         void SetActionVisual(Image bg, Text text, Rect rect, bool havePointer, Vector2 pointer)
@@ -1207,8 +1459,8 @@ namespace OssieCustomColors
             {
                 var root = NewImage("SavedColor", Color.white);
                 var border = NewImage("SavedColorBorder", Color.white);
-                var delete = NewImage("SavedColorDelete", ColDark);
-                var x = NewText("SavedColorDeleteText", "x", 11, TextAnchor.MiddleCenter, Color.white, delete.rectTransform);
+                var delete = NewImage("SavedColorEdit", ColDark);
+                var x = NewText("SavedColorEditText", "E", 11, TextAnchor.MiddleCenter, Color.white, delete.rectTransform);
                 border.transform.SetSiblingIndex(root.transform.GetSiblingIndex());
                 delete.transform.SetAsLastSibling();
                 root.gameObject.SetActive(false);
@@ -1318,7 +1570,8 @@ namespace OssieCustomColors
                 }
                 if (_useGuiRect.Contains(guiPos)) { UseColor(); return true; }
                 if (_saveGuiRect.Contains(guiPos)) { SaveColor(); return true; }
-                if (_cancelGuiRect.Contains(guiPos)) { _open = false; return true; }
+                if (_pickGuiRect.Contains(guiPos)) { StartEyedropperMode(); return true; }
+                if (_cancelGuiRect.Contains(guiPos)) { _editingSavedColorIndex = -1; _open = false; return true; }
                 if (_panelGuiRect.Contains(guiPos)) return true;
             }
 
@@ -1329,6 +1582,8 @@ namespace OssieCustomColors
                 else
                 {
                     _open = false;
+                    _deleteMode = false;
+                    _editingSavedColorIndex = -1;
                     HideCustomPaletteVisuals();
                     ShowNativeButtons();
                 }
@@ -1337,19 +1592,31 @@ namespace OssieCustomColors
 
             if (!_customMode) return false;
 
-            for (int i = 0; i < _deleteGuiRects.Count; i++)
+            if (_trashRt != null && _trashRt.gameObject.activeSelf && _trashGuiRect.Contains(guiPos))
             {
-                if (!_deleteGuiRects[i].Contains(guiPos)) continue;
-                _savedColors.RemoveAt(i);
-                if (_selectedIdx == i) _selectedIdx = -1;
-                else if (_selectedIdx > i) _selectedIdx--;
-                SaveColors();
+                _deleteMode = !_deleteMode;
+                _editingSavedColorIndex = -1;
+                if (_deleteMode)
+                    ShowUserMessage("OCC: delete mode. Click one saved color to remove it.");
+                return true;
+            }
+
+            for (int i = 0; !_deleteMode && i < _editGuiRects.Count; i++)
+            {
+                if (!_editGuiRects[i].Contains(guiPos)) continue;
+                BeginEditSavedColor(i);
                 return true;
             }
 
             for (int i = 0; i < _swatchGuiRects.Count; i++)
             {
                 if (!_swatchGuiRects[i].Contains(guiPos)) continue;
+                if (_deleteMode)
+                {
+                    DeleteSavedColor(i);
+                    return true;
+                }
+
                 SendColorChange(_savedColors[i]);
                 _selectedIdx = i;
                 return true;
@@ -1357,11 +1624,236 @@ namespace OssieCustomColors
 
             if (_plusRt != null && _plusRt.gameObject.activeSelf && _plusGuiRect.Contains(guiPos))
             {
+                _deleteMode = false;
+                _editingSavedColorIndex = -1;
                 Open(_lastDisplayColor);
                 return true;
             }
 
             return false;
+        }
+
+        void StartEyedropperMode()
+        {
+            PickCursor cursor;
+            if (!TryGetInventoryCursorForRequest(out cursor) || cursor == null)
+            {
+                ShowUserMessage("OCC: no inventory cursor found for color pick.");
+                return;
+            }
+
+            _eyedropperController = cursor.LocalPlayer != null ? cursor.LocalPlayer.UseController : _acceptSender;
+            _eyedropperPlayerNumber = cursor.networkNumber;
+            _pendingColorPageNumber = _allColorBtns != null && _allColorBtns.Length > 0 && _allColorBtns[0] != null
+                ? _allColorBtns[0].PageNumber
+                : (_inventoryBookCache != null ? _inventoryBookCache.currentPage : -1);
+            _eyedropperActive = true;
+            _eyedropperCancelQueued = false;
+            _pendingReopenPicker = false;
+            _reopenGotoRequested = false;
+            _open = false;
+            SetPickerGraphicsVisible(false);
+            SetCanvasVisible(false);
+
+            GameEventManager.SendEvent(new PlayerInventoryEvent(false, _eyedropperPlayerNumber));
+            HideInventoryCursorForEyedropper(cursor);
+            ShowUserMessage("OCC eyedropper: hover a block and click to copy. Empty click or Back cancels. Escape is disabled in this mode.");
+        }
+
+        void BeginEditSavedColor(int index)
+        {
+            if (_savedColors == null || index < 0 || index >= _savedColors.Count)
+                return;
+
+            _deleteMode = false;
+            _editingSavedColorIndex = index;
+            _selectedIdx = index;
+            Open(_savedColors[index]);
+            ShowUserMessage("OCC: editing saved color. Update Color replaces this slot.");
+        }
+
+        void DeleteSavedColor(int index)
+        {
+            if (_savedColors == null || index < 0 || index >= _savedColors.Count)
+                return;
+
+            _savedColors.RemoveAt(index);
+            if (_selectedIdx == index) _selectedIdx = -1;
+            else if (_selectedIdx > index) _selectedIdx--;
+            if (_editingSavedColorIndex == index) _editingSavedColorIndex = -1;
+            else if (_editingSavedColorIndex > index) _editingSavedColorIndex--;
+            SaveColors();
+            _deleteMode = false;
+            ShowUserMessage("OCC: deleted saved color.");
+        }
+
+        void HideInventoryCursorForEyedropper(PickCursor cursor)
+        {
+            if (cursor == null) return;
+
+            if (cursor.hoveredPick != null)
+            {
+                cursor.hoveredPick.IHoveredCursors.Remove(cursor);
+                cursor.hoveredPick = null;
+            }
+
+            cursor.Disable(sound: false);
+        }
+
+        bool TryGetInventoryCursorForRequest(out PickCursor cursor)
+        {
+            cursor = null;
+            if (_inventoryBookCache == null || _inventoryBookCache.cursors == null)
+                return false;
+
+            for (int i = 0; i < _inventoryBookCache.cursors.Count; i++)
+            {
+                var candidate = _inventoryBookCache.cursors[i];
+                if (candidate == null) continue;
+                if (_acceptSender != null && candidate.LocalPlayer != null && candidate.LocalPlayer.UseController == _acceptSender)
+                {
+                    cursor = candidate;
+                    return true;
+                }
+                if (cursor == null)
+                    cursor = candidate;
+            }
+
+            return cursor != null;
+        }
+
+        void HandlePendingPickerReopen()
+        {
+            if (!_pendingReopenPicker || _inventoryBookCache == null || !_inventoryBookCache.Visible)
+                return;
+
+            if (_pendingColorPageNumber >= 0 && !_inventoryBookCache.ScreenMode && _inventoryBookCache.currentPage != _pendingColorPageNumber)
+            {
+                if (!_reopenGotoRequested)
+                {
+                    _inventoryBookCache.GotoPage(_pendingColorPageNumber);
+                    _reopenGotoRequested = true;
+                }
+                return;
+            }
+
+            if (_layoutReady && IsColorPageActive())
+            {
+                _customMode = true;
+                _open = true;
+                _pendingReopenPicker = false;
+                _reopenGotoRequested = false;
+            }
+        }
+
+        public bool HandleEyedropperWorldAccept(PiecePlacementCursor cursor)
+        {
+            if (!_eyedropperActive || cursor == null || !EyedropperMatchesCursor(cursor))
+                return false;
+
+            if (cursor.Piece != null)
+            {
+                ShowUserMessage("OCC: place or drop the held block before picking a color.");
+                return true;
+            }
+
+            var placeable = cursor.hoveredPiece;
+            if (placeable == null || !placeable.canSetCustomColor || placeable.MarkedForDestruction || placeable.PickedUp)
+            {
+                CancelEyedropperMode(reopenPicker: true, placeable == null
+                    ? "OCC: no block selected; color pick cancelled."
+                    : "OCC: that block has no custom color; color pick cancelled.");
+                return true;
+            }
+
+            Color backend = new Color(placeable.CustomColor.r, placeable.CustomColor.g, placeable.CustomColor.b, 1f);
+            Color display = ToDisplayColor(backend);
+            SetCurrentDisplayColor(display);
+            _lastBackendColor = backend;
+            _lastBackendHex = ToHex(backend.r, backend.g, backend.b);
+
+            _eyedropperActive = false;
+            _eyedropperController = null;
+            _pendingReopenPicker = true;
+            _reopenGotoRequested = false;
+            _customMode = true;
+            _open = true;
+
+            GameEventManager.SendEvent(new PlayerInventoryEvent(true, _eyedropperPlayerNumber));
+            ShowUserMessage($"OCC: picked #{_lastDisplayHex}.");
+            return true;
+        }
+
+        bool EyedropperMatchesCursor(PiecePlacementCursor cursor)
+        {
+            if (_eyedropperPlayerNumber > 0)
+                return cursor.networkNumber == _eyedropperPlayerNumber;
+            if (_eyedropperController != null && cursor.LocalPlayer != null)
+                return cursor.LocalPlayer.UseController == _eyedropperController;
+            return true;
+        }
+
+        void CancelEyedropperMode(bool reopenPicker)
+        {
+            CancelEyedropperMode(reopenPicker, "OCC: color pick cancelled.");
+        }
+
+        void CancelEyedropperMode(bool reopenPicker, string message)
+        {
+            if (!_eyedropperActive) return;
+
+            ClearEyedropperStateOnly();
+            if (reopenPicker && _eyedropperPlayerNumber > 0)
+            {
+                _pendingReopenPicker = true;
+                _reopenGotoRequested = false;
+                _customMode = true;
+                _open = true;
+                GameEventManager.SendEvent(new PlayerInventoryEvent(true, _eyedropperPlayerNumber));
+            }
+            ShowUserMessage(message);
+        }
+
+        void ClearEyedropperStateOnly()
+        {
+            _eyedropperActive = false;
+            _eyedropperCancelQueued = false;
+            _eyedropperController = null;
+        }
+
+        void QueueEyedropperCancel(string message)
+        {
+            if (_eyedropperCancelQueued) return;
+
+            _eyedropperCancelQueued = true;
+            StartCoroutine(CancelEyedropperNextFrame(message));
+        }
+
+        System.Collections.IEnumerator CancelEyedropperNextFrame(string message)
+        {
+            yield return null;
+            _eyedropperCancelQueued = false;
+            if (_eyedropperActive)
+                CancelEyedropperMode(reopenPicker: true, message);
+        }
+
+        void SetCurrentDisplayColor(Color display)
+        {
+            _r = display.r;
+            _g = display.g;
+            _b = display.b;
+            Color.RGBToHSV(display, out _h, out _s, out _v);
+            _lastHueForSvTex = -1f;
+            _lastDisplayColor = new Color(_r, _g, _b, 1f);
+            _lastDisplayHex = ToHex(_r, _g, _b);
+            _hexInput = _lastDisplayHex;
+        }
+
+        void ShowUserMessage(string message)
+        {
+            if (UserMessageManager.Instance != null)
+                UserMessageManager.Instance.UserMessage(message);
+            Plugin.Log.LogInfo("[OssieCustomColors] " + message);
         }
 
         void UpdatePickerDrag(Vector2 guiPos)
@@ -1436,7 +1928,21 @@ namespace OssieCustomColors
 
         public void ReceiveEvent(InputEvent e)
         {
-            if (e == null || e.Key != InputEvent.InputKey.Accept) return;
+            if (e == null) return;
+            if (_eyedropperActive && e.Changed && e.Valueb && (e.Key == InputEvent.InputKey.Esc || e.Key == InputEvent.InputKey.Pause))
+            {
+                e.Consume();
+                return;
+            }
+
+            if (_eyedropperActive && e.Changed && e.Valueb && e.Key == InputEvent.InputKey.Back)
+            {
+                QueueEyedropperCancel("OCC: color pick cancelled.");
+                e.Consume();
+                return;
+            }
+
+            if (e.Key != InputEvent.InputKey.Accept) return;
             if (e.Sender == null) return;
             if (e.Sender.IsKeyboard && e.Sender.IsUsingPosition()) return;
 
@@ -1468,11 +1974,12 @@ namespace OssieCustomColors
                 _svTex.filterMode = FilterMode.Bilinear;
                 _svTex.wrapMode   = TextureWrapMode.Clamp;
             }
-            var px = new Color[64 * 64];
+            if (_svPixels == null || _svPixels.Length != 64 * 64)
+                _svPixels = new Color[64 * 64];
             for (int y = 0; y < 64; y++)
             for (int x = 0; x < 64; x++)
-                px[y * 64 + x] = Color.HSVToRGB(_h, x / 63f, y / 63f);
-            _svTex.SetPixels(px);
+                _svPixels[y * 64 + x] = Color.HSVToRGB(_h, x / 63f, y / 63f);
+            _svTex.SetPixels(_svPixels);
             _svTex.Apply();
         }
 
@@ -1495,17 +2002,31 @@ namespace OssieCustomColors
         void UseColor()
         {
             SendColorChange(new Color(_r, _g, _b, 1f));
+            _editingSavedColorIndex = -1;
             _open = false;
         }
 
         void SaveColor()
         {
             var color = new Color(_r, _g, _b, 1f);
+            if (_editingSavedColorIndex >= 0 && _editingSavedColorIndex < _savedColors.Count)
+            {
+                _savedColors[_editingSavedColorIndex] = color;
+                _selectedIdx = _editingSavedColorIndex;
+                SaveColors();
+                SendColorChange(color);
+                _open = false;
+                Plugin.Log.LogInfo($"[OssieCustomColors] Updated #{ToHex(_r, _g, _b)} at {_editingSavedColorIndex}");
+                _editingSavedColorIndex = -1;
+                return;
+            }
+
             _savedColors.Add(color);
             _selectedIdx = _savedColors.Count - 1;
             SaveColors();
             SendColorChange(color);
             _open = false;
+            _editingSavedColorIndex = -1;
             Plugin.Log.LogInfo($"[OssieCustomColors] Saved #{ToHex(_r, _g, _b)}, count={_savedColors.Count}");
         }
 
@@ -1577,37 +2098,155 @@ namespace OssieCustomColors
                 return false;
             }
 
-            // Nearest-neighbour interpolation across both sources (runtime overrides baked for same key).
-            var nearest = LutData.Entries
-                .Concat(_calibratedBackendColors)
-                .Select(pair => new LutNeighbor(pair.Key, pair.Value, ColorDistanceSq(displayColor, HexToColor(pair.Key))))
-                .OrderBy(n => n.DistanceSq)
-                .Take(8)
-                .ToArray();
+            // Nearest-neighbour interpolation across both sources. Runtime calibration wins
+            // when it shares a display key with the baked LUT.
+            int nearestCount = 0;
+            foreach (var pair in _calibratedBackendColors)
+                nearestCount = ConsiderLutNeighbor(displayColor, pair.Key, pair.Value, nearestCount);
+            foreach (var pair in LutData.Entries)
+            {
+                if (_calibratedBackendColors.ContainsKey(pair.Key))
+                    continue;
+                nearestCount = ConsiderLutNeighbor(displayColor, pair.Key, pair.Value, nearestCount);
+            }
 
-            if (nearest.Length == 0)
+            if (nearestCount == 0)
             {
                 backendColor = Color.black;
                 return false;
             }
 
-            if (nearest[0].DistanceSq <= 0.000001f)
+            if (_nearestDistances[0] <= 0.000001f)
             {
-                backendColor = nearest[0].Backend;
+                backendColor = _nearestBackendColors[0];
                 return true;
             }
 
             float totalWeight = 0f;
             var sum = Color.black;
-            for (int i = 0; i < nearest.Length; i++)
+            for (int i = 0; i < nearestCount; i++)
             {
-                float weight = 1f / Mathf.Max(0.000001f, nearest[i].DistanceSq);
-                sum += nearest[i].Backend * weight;
+                float weight = 1f / Mathf.Max(0.000001f, _nearestDistances[i]);
+                sum += _nearestBackendColors[i] * weight;
                 totalWeight += weight;
             }
 
             backendColor = new Color(sum.r / totalWeight, sum.g / totalWeight, sum.b / totalWeight, 1f);
             return true;
+        }
+
+        int ConsiderLutNeighbor(Color displayColor, string displayHex, Color backend, int nearestCount)
+        {
+            float distanceSq = ColorDistanceSq(displayColor, HexToColor(displayHex));
+            int insertAt = nearestCount;
+            while (insertAt > 0 && distanceSq < _nearestDistances[insertAt - 1])
+                insertAt--;
+
+            if (insertAt >= _nearestDistances.Length)
+                return nearestCount;
+
+            int max = Mathf.Min(nearestCount, _nearestDistances.Length - 1);
+            for (int i = max; i > insertAt; i--)
+            {
+                _nearestDistances[i] = _nearestDistances[i - 1];
+                _nearestBackendColors[i] = _nearestBackendColors[i - 1];
+            }
+
+            _nearestDistances[insertAt] = distanceSq;
+            _nearestBackendColors[insertAt] = backend;
+            return Mathf.Min(nearestCount + 1, _nearestDistances.Length);
+        }
+
+        Color ToDisplayColor(Color backendColor)
+        {
+            Color displayColor;
+            if (TryGetDisplayFromBackend(backendColor, out displayColor))
+                return displayColor;
+            return FromGameColor(backendColor);
+        }
+
+        bool TryGetDisplayFromBackend(Color backendColor, out Color displayColor)
+        {
+            string backendHex = ToHex(backendColor.r, backendColor.g, backendColor.b);
+
+            foreach (var pair in _calibratedBackendColors)
+            {
+                if (ToHex(pair.Value.r, pair.Value.g, pair.Value.b) == backendHex)
+                {
+                    displayColor = HexToColor(pair.Key);
+                    displayColor.a = 1f;
+                    return true;
+                }
+            }
+
+            foreach (var pair in LutData.Entries)
+            {
+                if (_calibratedBackendColors.ContainsKey(pair.Key))
+                    continue;
+                if (ToHex(pair.Value.r, pair.Value.g, pair.Value.b) == backendHex)
+                {
+                    displayColor = HexToColor(pair.Key);
+                    displayColor.a = 1f;
+                    return true;
+                }
+            }
+
+            int nearestCount = 0;
+            foreach (var pair in _calibratedBackendColors)
+                nearestCount = ConsiderBackendNeighbor(backendColor, HexToColor(pair.Key), pair.Value, nearestCount);
+            foreach (var pair in LutData.Entries)
+            {
+                if (_calibratedBackendColors.ContainsKey(pair.Key))
+                    continue;
+                nearestCount = ConsiderBackendNeighbor(backendColor, HexToColor(pair.Key), pair.Value, nearestCount);
+            }
+
+            if (nearestCount == 0)
+            {
+                displayColor = Color.black;
+                return false;
+            }
+
+            if (_nearestDistances[0] <= 0.000001f)
+            {
+                displayColor = _nearestDisplayColors[0];
+                displayColor.a = 1f;
+                return true;
+            }
+
+            float totalWeight = 0f;
+            var sum = Color.black;
+            for (int i = 0; i < nearestCount; i++)
+            {
+                float weight = 1f / Mathf.Max(0.000001f, _nearestDistances[i]);
+                sum += _nearestDisplayColors[i] * weight;
+                totalWeight += weight;
+            }
+
+            displayColor = new Color(sum.r / totalWeight, sum.g / totalWeight, sum.b / totalWeight, 1f);
+            return true;
+        }
+
+        int ConsiderBackendNeighbor(Color backendColor, Color displayColor, Color candidateBackend, int nearestCount)
+        {
+            float distanceSq = ColorDistanceSq(backendColor, candidateBackend);
+            int insertAt = nearestCount;
+            while (insertAt > 0 && distanceSq < _nearestDistances[insertAt - 1])
+                insertAt--;
+
+            if (insertAt >= _nearestDistances.Length)
+                return nearestCount;
+
+            int max = Mathf.Min(nearestCount, _nearestDistances.Length - 1);
+            for (int i = max; i > insertAt; i--)
+            {
+                _nearestDistances[i] = _nearestDistances[i - 1];
+                _nearestDisplayColors[i] = _nearestDisplayColors[i - 1];
+            }
+
+            _nearestDistances[insertAt] = distanceSq;
+            _nearestDisplayColors[insertAt] = displayColor;
+            return Mathf.Min(nearestCount + 1, _nearestDistances.Length);
         }
 
         // ---- utilities ----
@@ -1646,6 +2285,21 @@ namespace OssieCustomColors
                 Mathf.Pow(displayColor.g, exponent) * brightness,
                 Mathf.Pow(displayColor.b, exponent) * brightness,
                 displayColor.a);
+        }
+
+        static Color FromGameColor(Color backendColor)
+        {
+            float exponent = Mathf.Max(0.01f, Plugin.ColorCorrectionExponent.Value);
+            float brightness = Mathf.Clamp01(Plugin.ColorCorrectionBrightness.Value);
+            if (brightness <= 0.000001f)
+                return new Color(Mathf.Clamp01(backendColor.r), Mathf.Clamp01(backendColor.g), Mathf.Clamp01(backendColor.b), 1f);
+
+            float inverseExponent = 1f / exponent;
+            return new Color(
+                Mathf.Pow(Mathf.Clamp01(backendColor.r / brightness), inverseExponent),
+                Mathf.Pow(Mathf.Clamp01(backendColor.g / brightness), inverseExponent),
+                Mathf.Pow(Mathf.Clamp01(backendColor.b / brightness), inverseExponent),
+                1f);
         }
 
         static Texture2D Solid(Color c)
@@ -1722,20 +2376,6 @@ namespace OssieCustomColors
         static bool ControllerClick(Rect r)
         {
             return false;
-        }
-
-        class LutNeighbor
-        {
-            public readonly string DisplayHex;
-            public readonly Color Backend;
-            public readonly float DistanceSq;
-
-            public LutNeighbor(string displayHex, Color backend, float distanceSq)
-            {
-                DisplayHex = displayHex;
-                Backend = backend;
-                DistanceSq = distanceSq;
-            }
         }
 
         class CanvasSwatch
