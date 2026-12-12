@@ -4,13 +4,11 @@ using BepInEx.Logging;
 using HarmonyLib;
 using UnityEngine;
 
-[assembly: System.Reflection.AssemblyVersion("1.2.0")]
-[assembly: Cinnamon.AutoUpdate("Osqat/OssieCustomColors")]
+[assembly: System.Reflection.AssemblyVersion("1.3.0")]
 
 namespace OssieCustomColors
 {
-    [BepInPlugin("com.osqat.customcolors", "OssieCustomColors", "1.2.0")]
-    [BepInDependency("com.osqat.cinnamon", BepInDependency.DependencyFlags.HardDependency)]
+    [BepInPlugin("com.osqat.customcolors", "OssieCustomColors", "1.3.0")]
     public partial class Plugin : BaseUnityPlugin
     {
         public static ManualLogSource Log;
@@ -47,6 +45,7 @@ namespace OssieCustomColors
             var go = new GameObject("OssieCustomColors");
             DontDestroyOnLoad(go);
             go.AddComponent<ColorPickerUI>();
+            go.AddComponent<UpdateNotice>();
 
             new Harmony("com.osqat.customcolors").PatchAll();
             Log.LogInfo("[OssieCustomColors] loaded.");
